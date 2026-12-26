@@ -1,0 +1,31 @@
+#!/usr/bin/env -S bash -p
+#: bw-status - show vault state; safe, read-only, needs no approval.
+#: usage: bw-status [--sync]
+#: Prints: vault (unlocked|locked|unauthenticated), last-sync, unlocked-until, enrolled, repo (approved|not-approved).
+#:   --sync  pull the latest vault contents first (can exit 3/4/5/70). Run it when a just-added entry is not found.
+#: Exit: 0 whatever the state (a broken runtime directory: 2).
+set +x
+set -euo pipefail
+umask 077
+case ${1:-} in -h|--help) while IFS= read -r _l; do [[ $_l == "#: "* ]] && printf '%s\n' "${_l#"#: "}"; done <"$0"; exit 0 ;; esac      # docstring: the #: lines above
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/bw-common.sh"
+sync=0
+case ${1:-} in '') ;; --sync) sync=1 ;; *) bwc_usage "bw-status [--sync]" ;; esac
+bwc_init
+bwc_sess_load || bwc_key_drop     # no valid session: drop a stale key; never lock the vault or stop the ssh-agent (bw-status is not approval-gated)
+bwc_state
+if (( sync )); then
+  bwc_need_bw
+  BWC_BW_TIMEOUT=300 bwc_bw sync >/dev/null || { bwc_unlock_rc $?; bwc_die 70 "sync failed"; }
+  bwc_sess_load || true      # the sync may have unlocked, or another process replaced the key
+  bwc_state
+fi
+last=$(printf '%s' "${BWC_SJ:-}" | bwc_jq -r '.lastSync // "never"') || last=unknown
+left=-
+if [[ $BWC_STATE == unlocked ]]; then left=$(bwc_until); fi
+printf 'vault: %s\nlast-sync: %s\nunlocked-until: %s\nenrolled: %s\n' "$BWC_STATE" "$last" "$left" \
+  "$([[ -f $DPAPI_DIR/master.dpapi ]] && echo yes || echo no)"
+root=$(bwc_repo_root); via=
+if cover=$(bwc_cover_root); then [[ $cover == "$root" ]] || via=" (via $cover)"; fi
+printf 'repo: %s %s%s\n' "$root" "$(bwc_approved && echo approved || echo not-approved)" "$via"
+(( ! sync )) || echo "synced"

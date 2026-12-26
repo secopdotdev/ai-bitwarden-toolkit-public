@@ -1,0 +1,44 @@
+#!/usr/bin/env -S bash -p
+#: bw-run - run a command with vault values in its environment; output is masked best-effort.
+#: usage: bw-run [-e NAME=REF]... [--stdin REF] [--clean-env] [--no-mask] -- CMD [ARGS...]
+#:   -e NAME=REF  set env var NAME from REF (bw://ITEM[/FIELD] or bws://UUID; ITEM = exact name or UUID; FIELD default password).
+#:   --stdin REF  feed a value to the command's standard input.   --clean-env  start CMD with an empty environment.
+#:   --no-mask    do not mask echoes of the values in CMD's output.
+#: Exit: the command's own code; 125 = command never started, with `(before run; code N)` on stderr (3/4/5: stop and tell the operator).
+#: Example: bw-run -e GH_TOKEN=bw://github/password -- gh pr list
+set +x
+set -euo pipefail
+umask 077
+case ${1:-} in -h|--help) while IFS= read -r _l; do [[ $_l == "#: "* ]] && printf '%s\n' "${_l#"#: "}"; done <"$0"; exit 0 ;; esac      # docstring: the #: lines above
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/bw-common.sh"
+unset sval                      # an ambient export of these names would reach every child's environment
+usage="bw-run [-e NAME=REF]... [--stdin REF] [--clean-env] [--no-mask] -- CMD [ARGS...]"
+# Every failure before the command starts exits 125 (the command's own code is passed through afterwards).
+bwc_die() { local c=$1; shift; printf '%s: %s (before run; code %s)\n' "$BWC_PROG" "$*" "$c" >&2 || true; exit 125; }
+bwc_usage() { printf 'usage: %s (before run; code 2)\n' "$*" >&2 || true; exit 125; }
+# The EXIT trap bwc_init installs runs bwc__exit: before the command starts, any exit other than 0/125 (a set -e abort, a failing
+# tool, junk from jq) is a pre-run failure and must follow the 125 contract too. (After the `exec` below the trap is gone and the
+# exit status is the command's own.)
+bwc__exit() { local c=${1:-$?}; (( c == 0 || c == 125 )) || { printf '%s: internal error (before run; code 70)\n' "$BWC_PROG" >&2 || true; exit 125; }; }
+names=() refs=() sref='' flags=()
+while (($#)); do
+  case $1 in
+    -e) [[ $# -ge 2 && $2 =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.+)$ ]] || bwc_usage "$usage"
+        names+=("${BASH_REMATCH[1]}"); refs+=("${BASH_REMATCH[2]}"); shift 2 ;;
+    --stdin) [[ $# -ge 2 && -z $sref ]] || bwc_usage "$usage"; sref=$2; shift 2 ;;
+    --clean-env) flags+=(--clean-env); shift ;;
+    --no-mask) flags+=(--no-mask); shift ;;
+    --) shift; break ;;
+    *) bwc_usage "$usage" ;;
+  esac
+done
+(( $# )) || bwc_usage "$usage"
+bwc_init
+bwc_gate
+vals=() sval=''
+for r in "${refs[@]}"; do bwc_value "$r"; vals+=("$BWC_VAL"); done      # resolve everything first
+if [[ -n $sref ]]; then bwc_value "$sref"; sval=$BWC_VAL; fi
+BWC_VAL='' BWC_ITEM='' BWC_SESS=''
+emit() { local i; for i in "${!names[@]}"; do printf '%s\0%s\0' "${names[i]}" "${vals[i]}"; done
+         if [[ -n $sref ]]; then printf '@stdin\0%s\0' "$sval"; fi; }
+exec python3 -I -B "$BWC_LIB/bw_run.py" "${flags[@]}" -- "$@" 3< <(emit)

@@ -1,0 +1,18 @@
+# Example project map for bw-suggest: every row is invented. Copy to lib/bw-suggest-map.tsv and write your own rows.
+# Six TAB-separated fields: REPO  VAR  ROLE  ENTRY-ID  ACTION  CONFIDENCE
+#   REPO        repository path relative to $HOME; `*` is the only wildcard
+#   VAR         environment variable name the repository expects
+#   ROLE        ro | rw | ops | admin | api | smtp | ssh
+#   ENTRY-ID    vault item id (lowercase UUID; `bw-find --format ids` prints ids), or - if there is no entry yet
+#   ACTION      use | move | split | create | none
+#   CONFIDENCE  high | medium | low
+# This file names entry ids. If you publish your copy, do not publish your own rows.
+dev/example/infra	CLOUDFLARE_API_TOKEN	api	00000000-0000-4000-8000-000000000001	use	high
+dev/example/infra	TAILSCALE_AUTHKEY	api	00000000-0000-4000-8000-000000000002	use	high
+dev/example/infra	VCENTER_USER	ro	00000000-0000-4000-8000-000000000003	use	medium
+dev/example/infra	VCENTER_ADMIN_PASSWORD	admin	00000000-0000-4000-8000-000000000004	move	medium
+dev/example/infra	IDRAC_PASSWORD	ops	00000000-0000-4000-8000-000000000005	split	low
+dev/example/infra	SMTP_PASSWORD	smtp	-	create	low
+dev/example/infra	DEPLOY_SSH_KEY	ssh	00000000-0000-4000-8000-000000000006	use	high
+dev/example/sandbox-app*	DATABASE_PASSWORD	rw	00000000-0000-4000-8000-000000000007	use	high
+dev/example/sandbox-app*	GITHUB_TOKEN	api	-	create	medium

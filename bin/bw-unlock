@@ -1,0 +1,28 @@
+#!/usr/bin/env -S bash -p
+#: bw-unlock - unlock the vault for a limited time; the session key stays in the kernel keyring.
+#: usage: bw-unlock [--ttl 8h] [--interactive]
+#:   --ttl          lifetime 1m..7d (default 8h or $BITWARD_TTL); at expiry the vault locks itself.
+#:   --interactive  operator only: prompt for the master password on the terminal.
+#: Normally unnecessary: any command in an approved repo unlocks by itself. Exit: 0 ok, 2 usage/no terminal, 3 locked, 4 unauth, 5 repo not approved, 70 internal.
+set +x
+set -euo pipefail
+umask 077
+case ${1:-} in -h|--help) while IFS= read -r _l; do [[ $_l == "#: "* ]] && printf '%s\n' "${_l#"#: "}"; done <"$0"; exit 0 ;; esac      # docstring: the #: lines above
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/bw-common.sh"
+ttl='' interactive=0
+while (($#)); do
+  case $1 in
+    --ttl) [[ $# -ge 2 ]] || bwc_usage "bw-unlock [--ttl 8h] [--interactive]"; ttl=$2; shift 2 ;;
+    --interactive) interactive=1; shift ;;
+    *) bwc_usage "bw-unlock [--ttl 8h] [--interactive]" ;;
+  esac
+done
+bwc_init
+[[ -z $ttl ]] || bwc_ttl_secs "$ttl"
+if (( interactive )); then bwc_need_tty; else bwc_gate; fi    # before the early exit
+if bwc_sess_load; then
+  bwc_state
+  if [[ $BWC_STATE == unlocked ]]; then bwc_say "already unlocked until $(bwc_until)"; exit 0; fi
+fi
+if (( interactive )); then bwc_unlock_interactive; else bwc_unlock_auto; fi
+bwc_say "unlocked until $(bwc_until)"

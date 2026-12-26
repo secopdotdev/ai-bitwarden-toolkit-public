@@ -1,0 +1,29 @@
+#!/usr/bin/env -S bash -p
+#: bw-login - OPERATOR ONLY, interactive terminal: log this machine in to the vault.
+#: usage: bw-login
+#: Does nothing if already logged in. Exit: 0 ok, 2 no terminal/missing input, 3 stored key unreadable, 4 login failed, 70 internal.
+set +x
+set -euo pipefail
+umask 077
+case ${1:-} in -h|--help) while IFS= read -r _l; do [[ $_l == "#: "* ]] && printf '%s\n' "${_l#"#: "}"; done <"$0"; exit 0 ;; esac      # docstring: the #: lines above
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/bw-common.sh"
+unset cid csec                      # an ambient export of these names would reach every child's environment
+[[ $# -eq 0 ]] || bwc_usage "bw-login"
+bwc_init
+bwc_need_tty
+bwc_state
+[[ $BWC_STATE != unknown ]] || bwc_die 70 "bw is not responding"
+[[ $BWC_STATE == unauthenticated ]] || { bwc_say "already logged in"; exit 0; }
+if bwc_dpapi_get clientid; then
+  cid=$BWC_SECRET
+  bwc_dpapi_get clientsecret || bwc_die 3 "locked: stored API key cannot be decrypted (Windows login session unavailable?)"
+  csec=$BWC_SECRET
+else
+  bwc_prompt cid "API client_id" 0
+  bwc_prompt csec "API client_secret"
+fi
+BWC_SECRET=''
+[[ -n $cid && -n $csec ]] || bwc_die 2 "client_id and client_secret are required"
+BW_CLIENTID=$cid BW_CLIENTSECRET=$csec bwc_bw login --apikey >/dev/null || bwc_die 4 "unauthenticated: API-key login failed"
+cid='' csec=''
+bwc_say "logged in"

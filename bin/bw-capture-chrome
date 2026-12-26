@@ -1,0 +1,39 @@
+#!/usr/bin/env -S bash -p
+#: bw-capture-chrome - store a token shown on a page into a vault field; the token is never printed.
+#: usage: bw-capture-chrome SEL ITEM FIELD [--target URL-SUBSTRING]
+#:   SEL   selector of the element that shows the token.   ITEM FIELD  where to store it (not uri / ssh-key).
+#: The page must be open in the automation Chrome and match one of the entry's sites. Writes to the vault.
+#: An archived entry is refused (5, nothing stored): unarchive it in the Bitwarden app first.
+#: Prints `stored in ID field NAME`. Exit: 0 ok, 2 usage, 3 locked, 4 unauth, 5 refused (page changed: nothing stored), 6 not found, 70 internal.
+set +x
+set -euo pipefail
+umask 077
+case ${1:-} in -h|--help) while IFS= read -r _l; do [[ $_l == "#: "* ]] && printf '%s\n' "${_l#"#: "}"; done <"$0"; exit 0 ;; esac      # docstring: the #: lines above
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/bw-common.sh"
+unset out meta                      # an ambient export of these names would reach every child's environment
+usage="bw-capture-chrome SEL ITEM FIELD [--target URL-SUBSTRING]"
+target='' pos=()
+while (($#)); do
+  case $1 in
+    --target) [[ $# -ge 2 ]] || bwc_usage "$usage"; target=$2; shift 2 ;;
+    -*) bwc_usage "$usage" ;;
+    *) pos+=("$1"); shift ;;
+  esac
+done
+(( ${#pos[@]} == 3 )) || bwc_usage "$usage"
+sel=${pos[0]} item=${pos[1]} field=${pos[2]}
+case $field in uri|ssh-key|""|field:) bwc_die 2 "field not settable: ${field:-(empty)}" ;; esac     # before the page is read
+bwc_init
+bwc_get_item "$item"                      # the entry must already exist (bw-create first)
+bwc_item_origins
+bwc_cdp_url
+meta=$(jq -cn --arg cdp "$BWC_CDP" --arg target "$target" --arg sel "$sel" --argjson origins "$BWC_ORIGINS" \
+  '{cdp:$cdp,target:$target,origins:$origins,sel:$sel}') || bwc_die 70 "jq failed"
+rc=0
+out=$(printf '%s\0' "$meta" | python3 -I -B "$BWC_LIB/bw_cdp.py" capture && printf x) || rc=$?
+(( rc == 0 )) || exit "$rc"                # bw_cdp already printed the reason (5 = refused, nothing stored)
+BWC_NEW=${out%x}; out=''
+[[ -n $BWC_NEW ]] || bwc_die 5 "refused by policy: empty capture; nothing stored"
+bwc_item_set_field "$field" 0 || bwc_die 70 "vault update failed"
+BWC_NEW=''
+bwc_say "stored in $BWC_ITEM_ID field ${field#field:}"

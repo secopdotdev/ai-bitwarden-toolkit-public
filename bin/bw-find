@@ -1,0 +1,57 @@
+#!/usr/bin/env -S bash -p
+#: bw-find - search vault entries; prints METADATA ONLY (never a secret, note, field value or URI path).
+#: usage: bw-find [TERMS...] [--any] [--user S] [--url U] [--field NAME] [--type T] [--folder F] [--limit N] [--format json|lines|ids] [--scan-notes]
+#:   TERMS   words, all must match (--any: one is enough) as case/accent/"-_. "-insensitive substrings. Searching is name/username/host/folder/field-name/type only: never notes, passwords, TOTP, field values or URI paths.
+#:   --url   [scheme://]host[:port][/path]: host equal or a dot-suffix, port equal, path a prefix on a segment boundary; paths are matched, never printed.
+#:   --type login|note|card|identity|ssh|bank|license|passport; --field NAME (a field of that name exists); --user S (username substring).
+#:   Searches the WHOLE vault (not trashed, re-prompt entries included); --folder F narrows to folder F and below (any folder); --limit N caps after ranking.
+#:   --format lines: one entry per line id<TAB>name<TAB>username<TAB>type<TAB>sites<TAB>folder<TAB>usable (folder empty = none); ids: one id per line (no usable info); json (default): array, see below.
+#: Output (json): {id,name,folder (null = none),sites,username,has_password,has_totp,has_notes,field_names,type,field_types,has_attachments,attachments ([{id,name,size}]; size is the stored, encrypted size in bytes, larger than the file; id feeds `bw-delete ITEM --attachment ID`),reprompt,usable,creation_date,revision_date,password_revision_date,matched (only with terms)}. Use jq for anything else.
+#: --scan-notes (opt-in, needs --format json): one batched gitleaks run over the notes of the result entries; each record gains notes_secret_rules (sorted gitleaks rule ids, [] = none found or no note). Only rule ids are shown, never a note or a match. It finds token/key-like strings and keyword-labelled values (password: X); it MISSES passwords written in prose ("the password is X"), short/low-entropy ones and URL credentials. Missing or failing gitleaks = exit 70. About +0.5 s.
+#: usable=true only when the entry is in folder claude (or below) with re-prompt off. Any other entry is refused (exit 5) by the commands that use a secret until the operator moves it to folder claude / turns re-prompt off.
+#: Use the `id` (UUID) or exact `name` as ITEM in other commands. Exit: 0 ok, 2 usage, 3 locked, 4 unauth, 5 refused, 6 no match, 70 internal.
+#: A call takes about 7 s (two bw calls, list folders and list items). Example: bw-find github --url github.com --format lines
+# jq form of the URI rule, kept as the reference that tests/smoke-10.sh extracts (the live parser is lib/bw_find.py, same rule): def hostof: select(test("^[^:/]+://[^/?#]*[@:][^/?#]*[/?#].*@"; "s") | not) | (capture("^(?<s>[A-Za-z][A-Za-z0-9+.-]*)://(?:[^/?#]*@)?(?<h>[A-Za-z0-9._-]+|\\[[0-9A-Fa-f:.]+\\])") // null) | if . then "\(.s)://\(.h)" else null end;
+set +x
+set -euo pipefail
+umask 077
+case ${1:-} in -h|--help) while IFS= read -r _l; do [[ $_l == "#: "* ]] && printf '%s\n' "${_l#"#: "}"; done <"$0"; exit 0 ;; esac      # docstring: the #: lines above
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/bw-common.sh"
+unset items out folders BWC_ITEMS scope terms wire_format q_scan q_any q_user q_url q_field q_type q_limit q_format rc      # an ambient export of these names would reach every child's environment
+usage="bw-find [TERMS...] [--any] [--user S] [--url U] [--field NAME] [--type T] [--folder F] [--limit N] [--format json|lines|ids] [--scan-notes]"
+usage_err() { printf 'usage: %s\nsee docs/AGENT-SEARCH.md\n' "$usage" >&2 || true; exit 2; }
+terms=() q_scan=0 q_any=0 q_user='' q_url='' q_field='' q_type='' q_limit='' q_format=json folder=''
+while (($#)); do
+  case $1 in
+    --any) q_any=1; shift ;;
+    --scan-notes) q_scan=1; shift ;;
+    --user) [[ $# -ge 2 ]] || usage_err; q_user=$2; shift 2 ;;
+    --url) [[ $# -ge 2 ]] || usage_err; q_url=$2; shift 2 ;;
+    --field) [[ $# -ge 2 ]] || usage_err; q_field=$2; shift 2 ;;
+    --type) [[ $# -ge 2 ]] || usage_err; q_type=$2; shift 2 ;;
+    --folder) [[ $# -ge 2 ]] || usage_err; folder=$2; shift 2 ;;
+    --limit) [[ $# -ge 2 ]] || usage_err; q_limit=$2; shift 2 ;;
+    --format) [[ $# -ge 2 ]] || usage_err; q_format=$2; shift 2 ;;
+    -*) usage_err ;;
+    *) terms+=("$1"); shift ;;
+  esac
+done
+case $q_type in ''|login|note|card|identity|ssh|bank|license|passport) ;; *) usage_err ;; esac
+case $q_format in json|lines|ids) ;; *) usage_err ;; esac
+(( ! q_scan )) || [[ $q_format == json ]] || usage_err      # the result goes into the json records only
+[[ -z $q_limit || $q_limit =~ ^[1-9][0-9]{0,8}$ ]] || usage_err
+bwc_init
+scope=$folder      # empty = the whole vault (lookups only; secret use stays limited to folder $BWC_FOLDER, see lib/bw-common.sh)
+bwc_list_fast
+# The matcher gets the full item JSON on stdin only. Everything on fd 3 is search metadata (scope, folder list, filters, terms): no secret,
+# written with the printf builtin, so it is not in any argv either. The matcher builds each record from an allow-list.
+wire_format=$q_format; if (( q_scan )); then wire_format+=+scan-notes; fi
+emit() { printf '%s\0' "$scope" "$BWC_FOLDERS" "$q_any" "$q_user" "$q_url" "$q_field" "$q_type" "$q_limit" "$wire_format" "${terms[@]}"; }
+rc=0
+printf '%s' "$BWC_ITEMS" | python3 -I -B "$BWC_LIB/bw_find.py" 3< <(emit) || rc=$?
+case $rc in
+  0) ;;
+  2) usage_err ;;
+  6) exit 6 ;;      # the matcher already printed the one-line "not found ..." advice
+  *) bwc_die 70 "search failed" ;;
+esac

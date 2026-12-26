@@ -1,0 +1,53 @@
+#!/usr/bin/env -S bash -p
+#: bw-delete - move ONE entry to the Bitwarden trash (kept 30 days, undo with bw-restore), or delete ONE attachment of it (a vault WRITE).
+#: usage: bw-delete ITEM [--attachment ATTACHMENT-ID]
+#:   ITEM  exact name or UUID of a live entry in folder claude (or below), re-prompt off. There is no permanent-delete option.
+#:   --attachment ID  delete only that attachment of ITEM. PERMANENT: attachments have no trash. The entry itself stays.
+#:                   Get ids from `bw-find --format json` (field `attachments`).
+#: Prints `deleted ID ...` or `deleted attachment AID from ID ...`; undo an entry with `bw-restore ID`.
+#: Exit: 0 ok, 2 usage, 3 locked, 4 unauth, 5 refused, 6 not found/ambiguous/already in the trash/unknown attachment, 70 internal.
+#: Example: bw-delete old-svc
+set +x
+set -euo pipefail
+umask 077
+case ${1:-} in -h|--help) while IFS= read -r _l; do [[ $_l == "#: "* ]] && printf '%s\n' "${_l#"#: "}"; done <"$0"; exit 0 ;; esac      # docstring: the #: lines above
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/bw-common.sh"
+unset fresh st aid have before
+usage="bw-delete ITEM [--attachment ATTACHMENT-ID]"
+aid='' have=0 pos=()
+while (($#)); do
+  case $1 in
+    --attachment) [[ $# -ge 2 && $have == 0 ]] || bwc_usage "$usage"; aid=$2; have=1; shift 2 ;;
+    -*) bwc_usage "$usage" ;;                                                 # --permanent, -p and every other option: usage error
+    *) pos+=("$1"); shift ;;
+  esac
+done
+(( ${#pos[@]} == 1 )) && [[ -n ${pos[0]} ]] || bwc_usage "$usage"
+(( have == 0 )) || [[ $aid =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$ ]] || bwc_usage "$usage"
+bwc_init
+bwc_get_item "${pos[0]}"                                                      # policy check + unlock (lock not held here)
+bwc_hold_vault                                                                  # re-check and write under one lock
+fresh=$(bwc_bw get item "$BWC_ITEM_ID") || bwc_die 70 "re-read failed"
+st=$(printf '%s' "$fresh" | ID=$BWC_ITEM_ID IDS=$BWC_FIDS bwc_jq -r 'if .id != $ENV.ID or .deletedDate != null then "gone"
+  elif (.reprompt == null or .reprompt == 0) and (.folderId as $f | any(($ENV.IDS|fromjson)[]; . == $f)) then "ok" else "policy" end') || bwc_die 70 "jq failed"
+case $st in
+  ok) ;;
+  gone) bwc_die 6 "not found (the entry is in the trash or gone)" ;;
+  *) bwc_die 5 "refused by policy: the entry changed (folder or re-prompt) since it was read; nothing changed" ;;
+esac
+if (( have )); then
+  printf '%s' "$fresh" | AID=$aid bwc_jq -e '[.attachments[]? | select(.id == $ENV.AID)] | length >= 1' >/dev/null || bwc_die 6 "attachment not found on that entry; nothing deleted"
+  before=$(printf '%s' "$fresh" | bwc_jq -c '[.attachments[]?.id]') || bwc_die 70 "jq failed"
+  bwc_bw delete attachment "$aid" --itemid "$BWC_ITEM_ID" >/dev/null || bwc_die 70 "delete failed"
+  fresh=$(bwc_bw get item "$BWC_ITEM_ID") || bwc_die 70 "postcheck failed: re-read"
+  printf '%s' "$fresh" | ID=$BWC_ITEM_ID AID=$aid BEFORE=$before bwc_jq -e '.id == $ENV.ID and .deletedDate == null and ([.attachments[]?.id] == (($ENV.BEFORE|fromjson) - [$ENV.AID]))' >/dev/null \
+    || bwc_die 70 "postcheck failed: the attachment is still there, or another attachment changed"
+  BWC_HOLD=0; exec 9>&-
+  bwc_say "deleted attachment $aid from $BWC_ITEM_ID (permanent: attachments have no trash)"
+else
+  bwc_bw delete item "$BWC_ITEM_ID" >/dev/null || bwc_die 70 "delete failed"
+  fresh=$(bwc_bw get item "$BWC_ITEM_ID") || bwc_die 70 "postcheck failed: re-read"
+  printf '%s' "$fresh" | ID=$BWC_ITEM_ID bwc_jq -e '.id == $ENV.ID and .deletedDate != null' >/dev/null || bwc_die 70 "postcheck failed: the entry is not in the trash"
+  BWC_HOLD=0; exec 9>&-
+  bwc_say "deleted $BWC_ITEM_ID (in the trash for 30 days; restore with bw-restore $BWC_ITEM_ID)"
+fi

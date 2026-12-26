@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Stand-in that simulates "Windows login session unavailable": always fails.
+exit 1

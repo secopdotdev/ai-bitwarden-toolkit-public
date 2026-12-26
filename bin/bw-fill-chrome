@@ -1,0 +1,46 @@
+#!/usr/bin/env -S bash -p
+#: bw-fill-chrome - fill a login form in the automation Chrome from an entry; values never printed.
+#: usage: bw-fill-chrome ITEM (--field SEL=FIELD)... [--totp SEL] [--submit SEL] [--target URL-SUBSTRING]
+#:   --field   CSS selector = entry field (username, password, or a custom field name). Repeatable.
+#:   --totp    selector that receives the current one-time code.   --submit  selector to click afterwards.
+#:   --target  pick the tab whose URL contains this text.
+#: The page must already be open and its origin must be one of the entry's sites (else exit 5). Do not screenshot afterwards.
+#: Exit: 0 ok, 2 usage, 3 locked, 4 unauth, 5 refused (origin/page changed; earlier fields may be set: stop), 6 not found, 70 internal.
+set +x
+set -euo pipefail
+umask 077
+case ${1:-} in -h|--help) while IFS= read -r _l; do [[ $_l == "#: "* ]] && printf '%s\n' "${_l#"#: "}"; done <"$0"; exit 0 ;; esac      # docstring: the #: lines above
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/bw-common.sh"
+unset v meta fields                      # an ambient export of these names would reach every child's environment
+usage="bw-fill-chrome ITEM (--field SEL=FIELD)... [--totp SEL] [--submit SEL] [--target URL-SUBSTRING]"
+item='' sels=() flds=() submit='' target=''
+while (($#)); do
+  case $1 in
+    --field) [[ $# -ge 2 && $2 =~ ^(.+)=([A-Za-z0-9_:\ .-]+)$ ]] || bwc_usage "$usage"
+             sels+=("${BASH_REMATCH[1]}"); flds+=("${BASH_REMATCH[2]}"); shift 2 ;;
+    --totp) [[ $# -ge 2 ]] || bwc_usage "$usage"; sels+=("$2"); flds+=(totp); shift 2 ;;
+    --submit) [[ $# -ge 2 ]] || bwc_usage "$usage"; submit=$2; shift 2 ;;
+    --target) [[ $# -ge 2 ]] || bwc_usage "$usage"; target=$2; shift 2 ;;
+    -*) bwc_usage "$usage" ;;
+    *) [[ -z $item ]] || bwc_usage "$usage"; item=$1; shift ;;
+  esac
+done
+[[ -n $item ]] && (( ${#sels[@]} )) || bwc_usage "$usage"
+bwc_init
+bwc_get_item "$item"
+bwc_item_origins
+[[ $BWC_ORIGINS != '[]' ]] || bwc_die 5 "refused by policy: entry has no http(s) address to compare with the page origin"
+bwc_cdp_url
+fields=$(printf '%s\n' "${sels[@]}" | bwc_jq -R -s -c 'split("\n")[:-1] | map({sel:.})') || bwc_die 70 "jq failed"
+meta=$(jq -cn --arg cdp "$BWC_CDP" --arg target "$target" --arg submit "$submit" --argjson origins "$BWC_ORIGINS" --argjson fields "$fields" \
+  '{cdp:$cdp,target:$target,origins:$origins,fields:$fields,submit:(if $submit=="" then null else $submit end)}') || bwc_die 70 "jq failed"
+vals=()
+for f in "${flds[@]}"; do bwc_item_value "$f" || bwc_die 6 "field not found or empty: $f"; vals+=("$BWC_VAL"); done
+BWC_VAL='' BWC_ITEM=''
+# The helper's one stdout line ("filled N fields on ORIGIN") is printed after the last click. If it wrote to our stdout directly, a
+# closed or full stdout (or a reader that went away) would turn a completed fill+submit into status 120 -> 70, and a retry would
+# submit the form again. So the helper writes into a variable and bwc_say reports it, ignoring a broken stdout.
+rc=0
+out=$({ printf '%s\0' "$meta"; for v in "${vals[@]}"; do printf '%s\0' "$v"; done; } | python3 -I -B "$BWC_LIB/bw_cdp.py" fill) || rc=$?
+(( rc == 0 )) || exit "$rc"                # bw_cdp already printed the reason on stderr (5 = refused by policy)
+bwc_say "$out"

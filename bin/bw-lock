@@ -1,0 +1,14 @@
+#!/usr/bin/env -S bash -p
+#: bw-lock - end the session: lock the vault, clear the cached key, stop the bw-ssh-add agent.
+#: usage: bw-lock [--quiet]
+#: Idempotent; run it at the end of work. Exit: 0 ok, 70 a step failed (named on stderr).
+set +x
+set -euo pipefail
+umask 077
+case ${1:-} in -h|--help) while IFS= read -r _l; do [[ $_l == "#: "* ]] && printf '%s\n' "${_l#"#: "}"; done <"$0"; exit 0 ;; esac      # docstring: the #: lines above
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/bw-common.sh"
+quiet=0
+for a in "$@"; do case $a in --quiet) quiet=1 ;; *) bwc_usage "bw-lock [--quiet]" ;; esac; done
+bwc_init
+bwc_sess_load || true
+if bwc_lock_all; then [[ $quiet == 1 ]] || bwc_say "locked"; else bwc_die 70 "lock incomplete (failed steps named above)"; fi

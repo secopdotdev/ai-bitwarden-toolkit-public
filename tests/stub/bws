@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Offline stand-in for bws. Requires BWS_ACCESS_TOKEN in the environment (never argv).
+[[ -n ${BWS_ACCESS_TOKEN:-} && $1 == secret && $2 == get ]] || exit 1
+printf '{"id":"%s","key":"dummy","value":"dummy-bws-value-1"}\n' "$3"

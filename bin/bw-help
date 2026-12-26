@@ -1,0 +1,26 @@
+#!/usr/bin/env -S bash -p
+#: bw-help - print the agent guide (AGENT-GUIDE.md), list the commands, or show one command's help.
+#: usage: bw-help [--list | bw-NAME]
+#:   (none)   print AGENT-GUIDE.md, the single guide for agents
+#:   --list   print the first `#: ` line of every bin/bw-* command
+#:   bw-NAME  run `bin/bw-NAME --help` (NAME must match ^bw-[a-z-]+$ and be a file in bin/; else exit 2)
+#: Reads no vault and sources no library; needs no HOME. Exit: 0 ok, 2 usage or unknown command.
+set +x
+set -euo pipefail
+umask 077
+# Exemption from the library rule: this script sources nothing, so smoke-10 skips its source-order check.
+D=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+R=${D%/*}
+case ${1:-} in
+  -h|--help) [[ $# -le 1 ]] || { echo "usage: bw-help [--list | bw-NAME]" >&2; exit 2; }
+    while IFS= read -r _l; do [[ $_l == "#: "* ]] && printf '%s\n' "${_l#"#: "}"; done <"${BASH_SOURCE[0]}"; exit 0 ;;
+  "") [[ $# -eq 0 ]] || { echo "usage: bw-help [--list | bw-NAME]" >&2; exit 2; }
+    cat -- "$R/AGENT-GUIDE.md"; exit 0 ;;
+  --list) [[ $# -eq 1 ]] || { echo "usage: bw-help [--list | bw-NAME]" >&2; exit 2; }
+    for f in "$D"/bw-*; do
+      [[ -f $f ]] || continue
+      while IFS= read -r _l; do [[ $_l == "#: "* ]] && { printf '%s\n' "${_l#"#: "}"; break; }; done <"$f"
+    done; exit 0 ;;
+  *) [[ $# -eq 1 && $1 =~ ^bw-[a-z-]+$ && -f $D/$1 && ! -L $D/$1 ]] || { echo "bw-help: unknown command (usage: bw-help [--list | bw-NAME])" >&2; exit 2; }
+    exec "$D/$1" --help ;;
+esac

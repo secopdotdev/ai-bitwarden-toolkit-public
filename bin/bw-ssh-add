@@ -1,0 +1,44 @@
+#!/usr/bin/env -S bash -p
+#: bw-ssh-add - load an entry's SSH private key into a dedicated, time-limited ssh-agent.
+#: usage: bw-ssh-add ITEM [--ttl 1h]
+#:   --ttl  key lifetime in the agent, 1m..7d (default 1h). bw-lock stops the agent and removes the key.
+#: Prints the SSH_AUTH_SOCK path to use: SSH_AUTH_SOCK=<path> ssh ...
+#: Exit: 0 ok, 2 usage, 3 locked, 4 unauth, 5 refused, 6 not found / no key, 70 internal.
+set +x
+set -euo pipefail
+umask 077
+case ${1:-} in -h|--help) while IFS= read -r _l; do [[ $_l == "#: "* ]] && printf '%s\n' "${_l#"#: "}"; done <"$0"; exit 0 ;; esac      # docstring: the #: lines above
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/bw-common.sh"
+usage="bw-ssh-add ITEM [--ttl 1h]"
+ttl=1h item=''
+while (($#)); do
+  case $1 in
+    --ttl) [[ $# -ge 2 ]] || bwc_usage "$usage"; ttl=$2; shift 2 ;;
+    -*) bwc_usage "$usage" ;;
+    *) [[ -z $item ]] || bwc_usage "$usage"; item=$1; shift ;;
+  esac
+done
+[[ -n $item ]] || bwc_usage "$usage"
+bwc_init
+bwc_ttl_secs "$ttl"
+for t in ssh-agent ssh-add; do command -v "$t" >/dev/null 2>&1 || bwc_die 70 "required tool missing: $t"; done
+sock=$BWC_RUN/ssh-agent.sock
+bwc_get_item "$item"
+bwc_item_value ssh-key || bwc_item_value notes || bwc_die 6 "no SSH key in this entry"
+BWC_VAL=${BWC_VAL//$'\r'/}                                     # a key pasted with CRLF line ends: ssh-add rejects the CRs
+[[ $BWC_VAL == *"-----BEGIN"*"PRIVATE KEY-----"* ]] || bwc_die 6 "entry does not contain a private key"
+exec 8>"$BWC_RUN/ssh-agent.lock"                              # serialises check/start/add: concurrent runs never race the socket
+flock -w 120 8 || bwc_die 70 "timed out waiting for the ssh-agent lock"
+rc=0 apid=''; SSH_AUTH_SOCK=$sock ssh-add -l >/dev/null 2>&1 || rc=$?
+if (( rc == 2 )); then                                        # no live agent on our socket: start the dedicated one
+  rm -f "$sock"
+  aout=$(env -u SSH_AUTH_SOCK -u SSH_AGENT_PID ssh-agent -a "$sock" 8>&-) || bwc_die 70 "could not start ssh-agent"
+  [[ $aout =~ SSH_AGENT_PID=([0-9]+) ]] && apid=${BASH_REMATCH[1]}
+fi
+if ! printf '%s\n' "$BWC_VAL" | SSH_AUTH_SOCK=$sock ssh-add -t "$BWC_TTL_SECS" - >/dev/null 2>&1 8>&-; then
+  # an agent we started in this run holds nothing useful: stop it (an agent that was already running is left alone)
+  if [[ -n $apid ]]; then kill -- "$apid" 2>/dev/null || true; rm -f "$sock"; fi
+  bwc_die 70 "ssh-add failed"
+fi
+exec 8>&-                                                     # the long-lived agent must not inherit the lock
+bwc_say "$sock"

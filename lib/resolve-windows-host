@@ -1,0 +1,19 @@
+#!/usr/bin/env -S bash -p
+# Prints {"windows_target":"<host>"}: the address at which WSL2 reaches a program listening on the Windows host.
+# Only two networking modes are answered (wslinfo --networking-mode): mirrored gives 127.0.0.1, nat gives the IPv4 gateway of
+# the first default route. In any other mode (bridged, virtioproxy, none ...) that gateway need not be Windows, so this exits 1
+# with nothing printed, as it does when it cannot tell (no wslinfo, so not a recent WSL; no IPv4 gateway).
+# Both tools are called by absolute path: the answer decides where passwords are typed, so PATH does not choose them (bash itself is still found through PATH). There
+# is no environment override, and lib/bw-common.sh also refuses any answer that is not a loopback or private address.
+set -u
+mode=$(/usr/bin/wslinfo --networking-mode 2>/dev/null) || exit 1
+mode=${mode//$'\r'/}
+case $mode in
+  mirrored) host=127.0.0.1 ;;
+  nat)
+    routes=$(/usr/sbin/ip -4 route show default 2>/dev/null) || exit 1
+    [[ ${routes%%$'\n'*} =~ ^default\ via\ (([0-9]{1,3}\.){3}[0-9]{1,3})(\ |$) ]] || exit 1
+    host=${BASH_REMATCH[1]} ;;
+  *) exit 1 ;;
+esac
+printf '{"windows_target":"%s"}\n' "$host"

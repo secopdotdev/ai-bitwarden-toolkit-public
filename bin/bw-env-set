@@ -1,0 +1,35 @@
+#!/usr/bin/env -S bash -p
+#: bw-env-set - write one vault value into a git-ignored .env file; the value is never printed.
+#: usage: bw-env-set KEY REF [FIELD] [--file PATH] [--create]   (REF: ITEM | bw://item[/field] | bws://secret-uuid)
+#:   KEY     variable name to set.   REF  entry name or UUID, or a bw:// / bws:// reference (FIELD default: password).
+#:   --file  target file (default .env): must be git-ignored, untracked, owner-only, inside the approved repo.
+#:   --create  create the file if missing.
+#: Exit: 0 ok, 2 usage, 3 locked, 4 unauth, 5 refused (policy, unapproved repo, bad target), 6 not found/ambiguous, 70 internal.
+#: Do not read the file afterwards; use `env-toolkit report .env` to see which keys exist. Example: bw-env-set GH_TOKEN github --create
+set +x
+set -euo pipefail
+umask 077
+case ${1:-} in -h|--help) while IFS= read -r _l; do [[ $_l == "#: "* ]] && printf '%s\n' "${_l#"#: "}"; done <"$0"; exit 0 ;; esac      # docstring: the #: lines above
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/bw-common.sh"
+usage="bw-env-set KEY REF [FIELD] [--file PATH] [--create]   (REF: ITEM | bw://item[/field] | bws://secret-uuid)"
+file=.env create=0 pos=()
+while (($#)); do
+  case $1 in
+    --file) [[ $# -ge 2 ]] || bwc_usage "$usage"; file=$2; shift 2 ;;
+    --create) create=1; shift ;;
+    -*) bwc_usage "$usage" ;;
+    *) pos+=("$1"); shift ;;
+  esac
+done
+(( ${#pos[@]} >= 2 && ${#pos[@]} <= 3 )) || bwc_usage "$usage"
+key=${pos[0]} ref=${pos[1]} fld=${pos[2]:-}
+[[ $key =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || bwc_usage "$usage"
+[[ -z $fld || $ref != bw://*/* ]] || bwc_usage "$usage"      # bw://item/FIELD already names the field: a third argument would be silently ignored
+bwc_init
+bwc_gate
+bwc_root_exact
+py=(python3 -I -B "$BWC_LIB/bw_common.py")
+opts=(--root "$BWC_APPROVED_ROOT" --file "$file" --key "$key"); (( ! create )) || opts+=(--create)
+"${py[@]}" env-set "${opts[@]}" --dry </dev/null            # validate the target first; exits 5 before the vault is touched
+bwc_value "$ref" "$fld"                                      # resolve (may auto-unlock); exits 3/4/5/6
+printf '%s' "$BWC_VAL" | "${py[@]}" env-set "${opts[@]}"     # value on stdin only

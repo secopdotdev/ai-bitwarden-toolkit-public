@@ -1,0 +1,68 @@
+#!/usr/bin/env -S bash -p
+#: bw-approve - OPERATOR ONLY: approve, revoke or list the repos agents may use (add/revoke: terminal + Windows Yes click).
+#: usage: bw-approve [add|revoke [DIR]] | list
+#:   add (default)  approve the current repo (or DIR); the approval covers that directory and everything below it. Refuses /, $HOME and any ancestor of $HOME.
+#:                  Do not approve a shared or very broad directory such as /tmp or /mnt: everything below it would be covered.
+#:   revoke  remove the exact line for this directory (or DIR) and nothing else. A subtree cannot be excluded from a parent approval: with no line of its own the
+#:           directory is not revoked (exit 6, the covering line is named); revoke that parent line to uncover it. A stale line for /, $HOME or an ancestor can be revoked.
+#:   list  show all approved repos (needs no terminal); marks the line that is this directory (current), the line that covers it (covers current)
+#:         a line with no .git (plain: covers all below), a line whose directory is gone (missing) and a line that never covers (never covers: /, $HOME, an ancestor of $HOME, empty or relative,
+#:         or not the physical spelling: trailing slash, //, . or .. parts, a symlink). A line with control characters is shown escaped.
+#: Exit: 0 ok, 2 usage/no terminal/cancelled, 5 add refused (/, $HOME or an ancestor of $HOME), 6 revoke: no approval line for this directory, 70 internal.
+set +x
+set -euo pipefail
+umask 077
+case ${1:-} in -h|--help) while IFS= read -r _l; do [[ $_l == "#: "* ]] && printf '%s\n' "${_l#"#: "}"; done <"$0"; exit 0 ;; esac      # docstring: the #: lines above
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/bw-common.sh"
+usage='bw-approve [add|revoke [DIR]] | list'
+cmd=${1:-add}; [[ $# -eq 0 ]] || shift
+bwc_init
+f=$BWC_CONF/approved-repos
+case $cmd in
+  list)
+    [[ $# -eq 0 ]] || bwc_usage "$usage"
+    cur=$(bwc_repo_root); cov=$(bwc_cover_root) || cov=''; HOME_P=$(cd "$HOME" 2>/dev/null && pwd -P) || HOME_P=''
+    if [[ -s $f ]]; then
+      while IFS= read -r l || [[ -n $l ]]; do
+        m=''
+        if [[ $l == "$cur" ]]; then m="  (current)"; elif [[ -n $cov && $l == "$cov" ]]; then m="  (covers current)"; fi
+        # The coverage rule compares text with the physical path: a trailing slash, "//", "." or ".." parts and symlinked spellings never match.
+        p=$l
+        if [[ $l == /?* && -d $l ]]; then      # the x keeps a trailing newline; it is stripped only when this branch added it
+          if p=$(cd -P -- "$l" 2>/dev/null && pwd -P && printf x); then p=${p%x}; p=${p%$'\n'}; else p=$l; fi
+        fi
+        if [[ $l != /?* || $l == "$HOME_P" || $HOME_P == "$l"/* || $l/ == *//* || $l/ == */./* || $l/ == */../* || ( -n $p && $p != "$l" ) ]]; then
+          m+="  (never covers)"      # also empty, relative, /, $HOME or an ancestor of $HOME
+        elif [[ ! -d $l ]]; then m+="  (missing)"
+        elif [[ ! -e $l/.git ]]; then m+="  (plain: covers all below)"; fi
+        [[ $l != *[![:print:]]* ]] || printf -v l '%q' "$l"      # control characters are shown escaped, never raw
+        printf '%s%s\n' "$l" "$m"
+      done <"$f"
+    else echo "(none)"; fi ;;
+  add|revoke)
+    [[ $# -le 1 ]] || bwc_usage "$usage"
+    bwc_need_tty                                     # a terminal is necessary but not sufficient (an agent can allocate a pty)
+    root=$(cd "${1:-.}" 2>/dev/null && bwc_repo_root && printf x) || bwc_die 2 "bad directory"
+    root=${root%x}; root=${root%$'\n'}                  # exact path (a trailing newline in a directory name survives)
+    [[ $root != *$'\n'* ]] || bwc_die 2 "bad directory (a newline in the path cannot be stored)"
+    HOME_P=$(cd "$HOME" && pwd -P)
+    if [[ $cmd == add ]]; then      # the refusal is for add only: a stale line for / , $HOME or an ancestor (older versions allowed them) can still be revoked
+      [[ $root != / && $root != "$HOME_P" && $HOME_P != "$root"/* ]] || bwc_die 5 "refused by policy: will not approve /, the home directory or a directory above it"
+      msg="add this directory for the agent? The approval covers this directory and everything below it (subfolders, nested repos, worktrees inside). Do not approve a shared or very broad directory such as /tmp or /mnt."
+    else
+      if ! { [[ -f $f ]] && grep -Fxq -- "$root" "$f"; }; then    # only an exact line can be revoked; a covering parent line is not touched
+        cov=$(cd "$root" && bwc_cover_root) || cov=''
+        bwc_die 6 "no approval line for $root${cov:+; covered by $cov, revoke that line to uncover it}"
+      fi
+      msg="revoke this directory for the agent? Only this approval line is removed."
+    fi
+    bwc_win_confirm "$msg"$'\n\n'"$root" || bwc_die 2 "cancelled (no Yes from the Windows confirmation dialog)"
+    t=$(mktemp "$BWC_CONF/.approved.XXXXXX")
+    { [[ -f $f ]] && grep -Fxv -- "$root" "$f" || true; [[ $cmd == add ]] && printf '%s\n' "$root" || true; } | sort -u >"$t"
+    chmod 600 "$t"; mv -f "$t" "$f"
+    bwc_say "$cmd: $root"
+    if [[ $cmd == revoke ]] && cov=$(cd "$root" && bwc_cover_root) && [[ -n $cov ]]; then
+      bwc_say "warning: $root is still covered by $cov; revoke that line to uncover it"
+    fi ;;
+  *) bwc_usage "$usage" ;;
+esac

@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Offline stand-in for the bw CLI. Dummy data only. State lives in $STUB_DIR. Logs argv only.
+d=${STUB_DIR:-$(cat "${XDG_RUNTIME_DIR:-/nonexistent}/bitward-${BITWARD_INSTANCE:-x}/stub-dir" 2>/dev/null)}   # the timer unit has no STUB_DIR
+: "${d:?}"
+want=ZHVtbXktc2Vzc2lvbi1rZXktZHVtbXktc2Vzc2lvbi1rZXktZHVtbXk=
+echo "$*" >>"$d/calls.log"
+# opt-in flag rekey: every unlock hands out a NEW session key and only the newest one works, as with the real bw
+[[ -f $d/rekey && -f $d/key ]] && want=$(cat "$d/key")
+# new_key: replace the current key
+new_key() { want=$(printf 'dummy-rekeyed-session-%s-%s' "$RANDOM" "$RANDOM" | base64 -w0); printf '%s' "$want" >"$d/key"; }
+f=${STUB_ITEMS:-items.json}   # fixture file under $STUB_DIR
+# bw 2026.9.0 list items --search: terms split on whitespace, ANDed; each a case/accent-insensitive substring of name, username, URI hostname, notes, or an id prefix (8+ chars)
+search_jq='def fold: ascii_downcase | gsub("[\u00e0\u00e1\u00e2\u00e3\u00e4\u00e5\u0101]";"a";"i") | gsub("[\u00e8\u00e9\u00ea\u00eb]";"e";"i") | gsub("[\u00ec\u00ed\u00ee\u00ef]";"i";"i") | gsub("[\u00f2\u00f3\u00f4\u00f5\u00f6]";"o";"i") | gsub("[\u00f9\u00fa\u00fb\u00fc]";"u";"i") | gsub("\u00e7";"c";"i") | gsub("\u00f1";"n";"i");
+  def host: sub("^[A-Za-z][A-Za-z0-9+.-]*://";"") | sub("[/?#].*$";"") | sub("^.*@";"") | sub(":[0-9]*$";"");
+  ($ENV.S|fold|split("\\s+";null)|map(select(.!=""))) as $t
+  | [.[]|select(.deletedDate==null and ((.archivedDate!=null)==($ENV.A=="1")))|select(. as $i| ([$i.name,($i.login|objects|.username),$i.notes]+[($i.login|objects|.uris|arrays|.[]|objects|.uri|strings|host)]|map(strings|fold)) as $h | (($i.id|strings|ascii_downcase)//"") as $id | all($t[]; . as $x | any($h[]; contains($x)) or (($x|length)>=8 and ($id|startswith($x)))))]'
+reshape_jq='def absent($k): if has($k) then . else .[$k]=null end;
+  absent("organizationId") | absent("collectionIds") | absent("passwordHistory")
+  | if (.login|type)=="object" then .login |= (absent("username") | absent("passwordRevisionDate") | (if has("uris") then . else .uris=[] end)
+      | (if .password==null then del(.password) else . end) | (if .totp==null then del(.totp) else . end)) else . end
+  | if (.attachments|type)=="array" then .attachments |= map(if type=="object" then .url="https://files.example.test/reissued-"+$ENV.U else . end) else . end
+  | .creationDate="2026-01-05T00:00:00.000Z"'
+# stub_mark ID FILTER [VAR=value]: apply a jq filter to one entry of the fixture, in place
+stub_mark() { local id=$1 flt=$2; shift 2; env "$@" jq -c --arg id "$id" "map(if .id==\$id then ($flt) else . end)" "$d/$f" >"$d/$f.tmp" && mv -f "$d/$f.tmp" "$d/$f"; }
+# opt-in flag lock-kills: `lock` also makes the key useless until the next unlock, as with the real bw
+need() { [[ ${BW_SESSION:-} == "$want" && ! -f $d/vault-locked ]] || { echo "locked" >&2; exit 1; }; }
+# test hook (lock proof): a second process that WAITS for the vault lock (flock -w 20), then logs COMPETITOR to calls.log. A caller that
+# really holds the lock keeps it out until it is done; a caller that does not lets it in at once (the call sleeps 0.3 s so that shows).
+# It closes every inherited descriptor first: a copy of the caller's lock descriptor would keep the lock busy for ever.
+compete() {
+  ( for i in 3 4 5 6 7 8 9 10 11 12; do eval "exec $i>&-"; done; exec </dev/null >/dev/null 2>&1
+    exec 8>"$XDG_RUNTIME_DIR/bitward-$BITWARD_INSTANCE/bw.lock"
+    flock -w 20 8 && { echo COMPETITOR >>"$d/calls.log"; : >"$d/competitor.done"; } ) &
+  sleep 0.3
+}
+# test hook lock-after (its text: "$1 $2" of one call): right after that call another process has locked the vault
+# (lock-after-skip: how many matching calls to let through first)
+skip=$(cat "$d/lock-after-skip" 2>/dev/null || echo 0)
+if [[ $(cat "$d/lock-after" 2>/dev/null) == "$1 ${2:-}" ]] && { (( skip == 0 )) || { echo $((skip - 1)) >"$d/lock-after-skip"; false; }; }; then
+  trap 'rm -f "$d/lock-after"; : >"$d/vault-locked"; keyctl invalidate "$(keyctl search @u user "bitward:session:$BITWARD_INSTANCE" 2>/dev/null)" >/dev/null 2>&1' EXIT
+fi
+# test hook times-out (its text: "$1 $2" of one call): that call ends like one that hit its time limit
+[[ $(cat "$d/times-out" 2>/dev/null) == "$1 ${2:-}" ]] && exit "$(cat "$d/times-out-code" 2>/dev/null || echo 124)"
+case $1 in
+  status)
+    if [[ ! -f $d/loggedin ]]; then s=unauthenticated; elif [[ ${BW_SESSION:-} == "$want" && ! -f $d/vault-locked ]]; then s=unlocked; else s=locked; fi
+    printf '{"serverUrl":null,"lastSync":"2026-01-01T00:00:00.000Z","userEmail":"dummy@example.test","status":"%s"}\n' "$s" ;;
+  login) [[ -n ${BW_CLIENTID:-} && -n ${BW_CLIENTSECRET:-} ]] || exit 1; touch "$d/loggedin"; echo "logged in" ;;
+  unlock) [[ -f $d/loggedin ]] || exit 1
+    if [[ $2 == --passwordenv ]]; then n=$3; [[ -n ${!n:-} ]] || exit 1; fi
+    [[ -f $d/unlock-fail ]] && exit 1   # test hook: the unlock is refused
+    [[ -f $d/unlock-fail-later && -f $d/vault-locked ]] && exit 1   # test hook: unlocks fail once the vault has been locked
+    rm -f "$d/vault-locked"
+    [[ -f $d/rekey ]] && new_key
+    printf '%s' "$want" ;;
+  lock) [[ -f $d/lock-kills ]] && : >"$d/vault-locked"; echo "Your vault is locked." ;;
+  sync) need; echo "Syncing complete."
+    # test hook rotate-after-sync: right after the sync another process's unlock has replaced the key (needs rekey)
+    if [[ -f $d/rotate-after-sync ]]; then rm -f "$d/rotate-after-sync"; new_key
+      printf '%s' "$want" | keyctl padd user "bitward:session:$BITWARD_INSTANCE" @u >/dev/null 2>&1; fi ;;
+  generate) printf 'REPLACE-me:dmyGenerated-Pw-0123456789abcdef' ;;
+  list) need
+    A=0; [[ " $* " == *" --archived "* ]] && A=1; export A      # as bw with Premium: the live list leaves archived entries out, --archived lists only them
+    case $2 in
+      folders) printf '[{"id":"f1","name":"claude"},{"id":"f2","name":"other"},{"id":"f3","name":"claude/sub"},{"id":"f4","name":"claudeX"}]' ;;
+      items) [[ -f $d/list-empty ]] && exit 0   # test hook: the list call succeeds with no output
+        if [[ ${3:-} == --search ]]; then [[ -f $d/search-blind-colon && $4 == *:* ]] && { echo '[]'; exit 0; }   # test hook: a search that cannot find a name containing a colon
+          S=$4 jq -c "$search_jq" "$d/$f"; else [[ -f $d/compete-list ]] && { rm -f "$d/compete-list"; compete; }; jq -c '[.[]|select(.deletedDate==null and ((.archivedDate!=null)==($ENV.A=="1")))]' "$d/$f"; fi ;;
+    esac ;;
+  get) need
+    # test hook rotate-after (its text: item|template): right after this answer another process's unlock has replaced the key,
+    # in the keyring too (needs rekey)
+    if [[ $(cat "$d/rotate-after" 2>/dev/null) == "$2" ]]; then
+      rm -f "$d/rotate-after"; new_key
+      printf '%s' "$want" | keyctl padd user "bitward:session:$BITWARD_INSTANCE" @u >/dev/null 2>&1
+    fi
+    case $2 in
+      item) # test hook tamper-on (set by an edit when tamper-read exists): reads return the entry with a changed note, like a bw that altered more than the name
+        if [[ -f $d/tamper-on ]]; then jq -ce --arg id "$3" '.[]|select(.id==$id)|.notes="tampered"' "$d/$f" || exit 1
+        else jq -ce --arg id "$3" '.[]|select(.id==$id)' "$d/$f" || exit 1; fi
+        gn=$(( $(cat "$d/get.n" 2>/dev/null || echo 0) + 1 )); echo "$gn" >"$d/get.n"
+        # test hooks: the flag file makes the entry be trashed / moved out of claude / put under re-prompt right after this read
+        # (a concurrent change between check and write); compete-get2 starts a lock competitor at the 2nd read (bw-rename's re-read under the lock)
+        if [[ -f $d/race-after-get ]]; then rm -f "$d/race-after-get"; stub_mark "$3" '.deletedDate="2026-01-03T00:00:00.000Z"'; fi
+        if [[ -f $d/race-move ]]; then rm -f "$d/race-move"; stub_mark "$3" '.folderId="f2"'; fi
+        if [[ -f $d/race-undelete ]]; then rm -f "$d/race-undelete"; stub_mark "$3" '.deletedDate=null'; fi
+        if [[ -f $d/race-reprompt ]]; then rm -f "$d/race-reprompt"; stub_mark "$3" '.reprompt=1'; fi
+        if [[ -f $d/compete-get2 && $gn == 2 ]]; then rm -f "$d/compete-get2"; compete; fi ;;
+      totp) printf '123456\n' ;;
+      template) printf '{"organizationId":null,"collectionIds":null,"folderId":null,"type":1,"name":"","notes":null,"favorite":false,"fields":[],"login":{"uris":[],"username":null,"password":null,"totp":null},"reprompt":0}' ;;
+      attachment) out=; for ((i=1;i<=$#;i++)); do [[ ${!i} == --output ]] && { j=$((i+1)); out=${!j}; }; done
+        mkdir -p "$out"; printf 'dummy-attachment-bytes\n' >"${out}$3" ;;
+    esac ;;
+  create) need
+    case $2 in
+      item) base64 -d >"$d/created.json"; jq -c '.id="99999999-9999-9999-9999-999999999999"' "$d/created.json" ;;
+      attachment) for ((i=1;i<=$#;i++)); do [[ ${!i} == --file ]] && { j=$((i+1)); fn=$(basename "${!j}"); }; done
+        jq -c --arg fn "$fn" '.[0]|.attachments=[{"id":"att-1","fileName":$fn}]' "$d/items.json" ;;
+    esac ;;
+  delete) need   # delete item ID | delete attachment AID --itemid ID. Never permanent: --permanent / -p is refused (exit 1) so a mutant is caught
+    for a in "$@"; do [[ $a == --permanent || $a == -p ]] && exit 1; done
+    [[ -f $d/compete-write ]] && { rm -f "$d/compete-write"; compete; }
+    [[ -f $d/noop ]] && exit 0   # test hook: a write that silently did nothing
+    case $2 in
+      item) jq -e --arg id "$3" 'any(.[]; .id==$id and .deletedDate==null)' "$d/$f" >/dev/null || exit 1
+        stub_mark "$3" '.deletedDate="2026-01-02T00:00:00.000Z"' ;;
+      attachment) [[ $4 == --itemid && $# -eq 5 ]] || exit 1
+        jq -e --arg id "$5" --arg a "$3" 'any(.[]; .id==$id and any(.attachments[]?; .id==$a))' "$d/$f" >/dev/null || exit 1
+        if [[ -f $d/wipe-att ]]; then stub_mark "$5" '.attachments=[]'   # test hook: a delete that also removes the other attachments
+        else stub_mark "$5" '.attachments|=map(select(.id!=$ENV.AID))' AID="$3"; fi ;;
+      *) exit 1 ;;
+    esac ;;
+  restore) need
+    [[ $2 == item && $# -eq 3 ]] || exit 1
+    [[ -f $d/compete-write ]] && { rm -f "$d/compete-write"; compete; }
+    [[ -f $d/noop ]] && exit 0
+    jq -e --arg id "$3" 'any(.[]; .id==$id and .deletedDate!=null)' "$d/$f" >/dev/null || exit 1
+    stub_mark "$3" '.deletedDate=null' ;;
+  edit) need; base64 -d >"$d/edited.json"
+    [[ -f $d/compete-write ]] && { rm -f "$d/compete-write"; compete; }
+    [[ -f $d/edit-fail ]] && exit 1   # test hook: the edit fails and stores nothing
+    [[ -f $d/tamper-read ]] && : >"$d/tamper-on"
+    if [[ -f $d/edit-apply ]]; then   # test hook (bw-rename): store the edit like the real bw does; edit-noop stores nothing, edit-drop-notes stores the entry without .notes
+      jq -e --arg id "$3" 'any(.[]; .id==$id and .deletedDate==null)' "$d/$f" >/dev/null || exit 1
+      if [[ ! -f $d/edit-noop ]]; then
+        D=0; [[ -f $d/edit-drop-notes ]] && D=1
+        D=$D jq -c --arg id "$3" --slurpfile n "$d/edited.json" 'map(if .id==$id then ($n[0] | .revisionDate="2026-01-04T00:00:00.000Z" | if $ENV.D=="1" then del(.notes) else . end) else . end)' "$d/$f" >"$d/$f.tmp" && mv -f "$d/$f.tmp" "$d/$f" || exit 1
+        # test hooks: edit-reshape stores the entry as bw 2026.9.0 hands it back after any edit (same values, another shape);
+        # edit-change-field changes the second custom field; edit-drop-values loses the password, the URIs and one attachment
+        [[ -f $d/edit-reshape ]] && stub_mark "$3" "$reshape_jq" U="$RANDOM$RANDOM"
+        [[ -f $d/edit-change-field ]] && stub_mark "$3" '.fields[1].value="changed-by-bw"'
+        [[ -f $d/edit-drop-values ]] && stub_mark "$3" 'del(.login.password) | .login.uris=[] | .attachments|=.[:1]'
+      fi
+      [[ -f $d/edit-fail-after ]] && exit 1   # test hook: the edit is stored, then the call fails (a response that got lost)
+      jq -c --arg id "$3" '.[]|select(.id==$id)' "$d/$f"
+    else jq -c . "$d/edited.json"; fi ;;
+  encode) base64 -w0 ;;
+  *) exit 1 ;;
+esac

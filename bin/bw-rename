@@ -1,0 +1,101 @@
+#!/usr/bin/env -S bash -p
+#: bw-rename - rename ONE entry (a vault WRITE): changes only its name; fields, notes, URIs, attachments and folder stay as they are.
+#: usage: bw-rename ITEM NEW-NAME
+#:   ITEM      exact name or UUID of a live entry in folder claude (or below), re-prompt off (same rule as bw-delete).
+#:             Refused (5) when an edit would damage the entry: it is archived, has more than 5 password history items, or has two hidden
+#:             fields with the same name and different values (every edit would add a history item).
+#:   NEW-NAME  1..120 printable ASCII characters (space to ~); no `/`, no leading or trailing space, not shaped like a UUID, and no leading `-`
+#:             (refused as an option). `|`, `-` inside the name and spaces are fine. Non-ASCII letters, control characters, tab and newline are refused.
+#:             Convention: `System kind | Scope | Role` (see bw-create --help). Refused (5) when a live or archived entry anywhere in the vault already has that name (archived ones are seen only with Premium).
+#: Prints `renamed ID OLD -> NEW` (or `unchanged ID` when the name is already NEW). Undo = rename back, only if the old name meets the NEW-NAME
+#: rules (otherwise bw-rename prints a note after the rename; undo it in the Bitwarden app). For a batch of renames, stop at the first non-zero exit.
+#: Exit: 0 ok, 2 usage (also a bad NEW-NAME), 3 locked, 4 unauth, 5 refused (policy, name exists), 6 not found/ambiguous/in the trash, 70 internal.
+#: Example: bw-rename old-name 'OPNsense firewall | prod | read-only'
+set +x
+set -euo pipefail
+umask 077
+case ${1:-} in -h|--help) while IFS= read -r _l; do [[ $_l == "#: "* ]] && printf '%s\n' "${_l#"#: "}"; done <"$0"; exit 0 ;; esac      # docstring: the #: lines above
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/bw-common.sh"
+unset fresh st dmg json all arch dups old olds new after same delta  # an ambient export of these names would reach every child's environment
+usage="bw-rename ITEM NEW-NAME"
+pos=()
+while (($#)); do
+  case $1 in
+    -*) bwc_usage "$usage" ;;                                                 # no options
+    *) pos+=("$1"); shift ;;
+  esac
+done
+(( ${#pos[@]} == 2 )) && [[ -n ${pos[0]} ]] || bwc_usage "$usage"
+new=${pos[1]}
+bwc_name_ok "$new" || bwc_usage "$usage (NEW-NAME: 1..120 printable ASCII characters, no /, no leading or trailing space, not a UUID)"
+bwc_init
+bwc_get_item "${pos[0]}"                                                      # policy check + unlock (lock not held here)
+bwc_hold_vault                                                                  # re-check, collision check, write and postcheck under one lock
+fresh=$(bwc_bw get item "$BWC_ITEM_ID") || bwc_die 70 "re-read failed"
+st=$(printf '%s' "$fresh" | ID=$BWC_ITEM_ID IDS=$BWC_FIDS bwc_jq -r 'if .id != $ENV.ID or .deletedDate != null then "gone"
+  elif (.reprompt == null or .reprompt == 0) and (.folderId as $f | any(($ENV.IDS|fromjson)[]; . == $f)) then "ok" else "policy" end') || bwc_die 70 "jq failed"
+case $st in
+  ok) ;;
+  gone) bwc_die 6 "not found (the entry is in the trash or gone)" ;;
+  *) bwc_die 5 "refused by policy: the entry changed (folder or re-prompt) since it was read; nothing changed" ;;
+esac
+same=$(printf '%s' "$fresh" | N=$new bwc_jq -r '(.name // "") == $ENV.N') || bwc_die 70 "jq failed"      # decided in jq: $(...) would strip a trailing newline of the stored name
+old=$(printf '%s' "$fresh" | bwc_jq -j '.name // ""' && printf x) || bwc_die 70 "jq failed"
+old=${old%x}
+if [[ $same == true ]]; then
+  BWC_HOLD=0; exec 9>&-
+  bwc_say "unchanged $BWC_ITEM_ID (the name is already that)"
+  exit 0
+fi
+# `bw edit item` keeps only the newest 5 password-history items and can unarchive an archived entry: refuse before writing
+dmg=$(printf '%s' "$fresh" | bwc_jq -r 'if .archivedDate != null then "archived" elif (.passwordHistory // [] | length) > 5 then "history"
+  elif ([.fields[]? | select(.type == 1 and (.name // "") != "")] as $h | any($h[]; . as $e | (.value // "") != "" and .value != (first($h[] | select(.name == $e.name)) | .value))) then "hidden"
+  else "" end') || bwc_die 70 "jq failed"
+case $dmg in
+  archived) bwc_die 5 "refused by policy: the entry is archived and an edit could unarchive it; nothing changed" ;;
+  history) bwc_die 5 "refused by policy: the entry has more than 5 password history items and an edit would drop the oldest; nothing changed" ;;
+  hidden) bwc_die 5 "refused by policy: the entry has two hidden fields with the same name and different values, and an edit would add a password history item; nothing changed" ;;
+esac
+# collision: a live entry ANYWHERE in the vault with exactly this name (trashed ones do not count). The whole live list is read and
+# compared with jq, not `list items --search`, so search syntax in a vendor name (: + - * ~) cannot hide a duplicate.
+all=$(bwc_bw list items) || bwc_die 70 "bw list items failed"
+arch=$(bwc_bw list items --archived) || bwc_die 70 "bw list items failed"      # the live list leaves archived entries out
+dups=$(printf '%s\n%s' "$all" "$arch" | ID=$BWC_ITEM_ID N=$new bwc_jq -s '[(if length==2 then . else error end)[][]|select(.name == $ENV.N and .deletedDate == null and .id != $ENV.ID)]|length') || bwc_die 70 "jq failed"
+bwc_count "$dups"; all='' arch=''
+(( BWC_N == 0 )) || bwc_die 5 "refused by policy: an entry with this name already exists; nothing changed"
+json=$(printf '%s' "$fresh" | N=$new bwc_jq -c '.name = $ENV.N') || bwc_die 70 "jq failed"
+# a failure past this point may follow a committed edit: say which name the entry carries now (names themselves are not printed)
+failed() { # $1 message; exit 70
+  local s
+  s=$(bwc_bw get item "$BWC_ITEM_ID" | ID=$BWC_ITEM_ID O=$old N=$new bwc_jq -r 'if .id != $ENV.ID then "unknown"
+    elif .name == $ENV.N then "the name is now the NEW name" elif .name == $ENV.O then "the name is unchanged (still the old name)" else "the name is neither the old nor the new name" end') || s=''
+  bwc_die 70 "$1 (entry $BWC_ITEM_ID: ${s:-state unknown, the re-read failed}; inspect the entry with its id before any retry)"
+}
+printf '%s' "$json" | bwc_item_write || failed "rename failed"
+json=''
+after=$(bwc_bw get item "$BWC_ITEM_ID") || failed "postcheck failed: re-read"
+# the entry must carry the new name and be equal to the one before in every field except name, revisionDate and creationDate (the
+# server sets both dates). `bw edit item`
+# rewrites the shape of what it was given, which is not a change: null, "", [], {} and a missing key are the same (no URL comes back
+# as `uris: []`, a null password or totp is left out) and attachment urls are issued anew by the server. jq answers "ok" or the
+# paths that differ: keys and indexes only, never a value.
+delta=$(printf '%s\n%s' "$fresh" "$after" | ID=$BWC_ITEM_ID N=$new bwc_jq -r -s '
+  def blank: . == null or . == "" or . == [] or . == {};
+  def norm: if type == "object" then with_entries((.value |= norm) | select(.value | blank | not))
+    elif type == "array" then map(norm | if blank then null else . end) else . end;
+  def shape: del(.name, .revisionDate, .creationDate)
+    | if (.attachments | type) == "array" then .attachments |= map(if type == "object" then del(.url) else . end) else . end | norm;
+  def differ($x; $y; $p): if $x == $y then empty
+    elif ($x | type) == "object" and ($y | type) == "object" then (($x + $y) | keys[]) as $k | differ($x[$k]; $y[$k]; if $p == "" then $k else $p + "." + $k end)
+    elif ($x | type) == "array" and ($y | type) == "array" and ($x | length) == ($y | length) then range($x | length) as $i | differ($x[$i]; $y[$i]; $p + "[\($i)]")
+    else $p end;
+  .[0] as $b | .[1] as $a
+  | [(if $a.id != $ENV.ID then "id" else empty end), (if $a.name != $ENV.N then "name" else empty end), differ($b | shape; $a | shape; "")]
+  | if length == 0 then "ok" else join(", ") end') || delta=''
+[[ $delta == ok ]] \
+  || failed "postcheck failed: the entry is not the old one with only its name changed${delta:+ (differs: $delta)}"
+BWC_HOLD=0; exec 9>&-
+fresh='' after=''
+olds=$(printf '%s' "$old" | bwc_jq -Rrs 'gsub("[\\p{C}]"; " ")') || olds=''      # names are metadata; control characters never reach the terminal
+bwc_say "renamed $BWC_ITEM_ID $olds -> $new"
+bwc_name_ok "$old" || { printf '%s\n' "note: the old name cannot be restored with bw-rename" >&2 || true; }      # undo by renaming back would be a usage error

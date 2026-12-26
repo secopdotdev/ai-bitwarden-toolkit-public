@@ -1,0 +1,29 @@
+#!/usr/bin/env -S bash -p
+#: bw-attach - upload a file as an attachment to an existing entry (a vault WRITE).
+#: usage: bw-attach ITEM PATH
+#:   PATH  readable regular file (not a symlink).
+#: Prints `attached ATTACHMENT-ID to ID`. Exit: 0 ok, 2 usage, 3 locked, 4 unauth, 5 refused, 6 not found/ambiguous, 70 internal.
+set +x
+set -euo pipefail
+umask 077
+case ${1:-} in -h|--help) while IFS= read -r _l; do [[ $_l == "#: "* ]] && printf '%s\n' "${_l#"#: "}"; done <"$0"; exit 0 ;; esac      # docstring: the #: lines above
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/bw-common.sh"
+unset fresh res aid                   # an ambient export of these names would reach every child's environment
+usage="bw-attach ITEM PATH"
+[[ $# -eq 2 ]] || bwc_usage "$usage"
+item=$1 path=$2
+[[ -f $path && ! -L $path && -r $path ]] || bwc_die 2 "PATH must be a readable regular file (not a symlink)"
+[[ $path != -* ]] || path=./$path                                           # never let bw or basename read the name as an option
+bwc_init
+bwc_get_item "$item"                                                        # policy check + unlock (lock not held here)
+bwc_hold_vault                                                                  # re-check and upload run under the vault lock
+fresh=$(bwc_bw get item "$BWC_ITEM_ID") || bwc_die 70 "re-read failed"
+printf '%s' "$fresh" | ID=$BWC_ITEM_ID bwc_jq -e '.id == $ENV.ID and .deletedDate == null' >/dev/null || bwc_die 6 "not found (the entry is in the trash or gone)"
+bwc_recheck_policy "$fresh"
+fresh=''
+res=$(BWC_BW_TIMEOUT=900 bwc_bw create attachment --file "$path" --itemid "$BWC_ITEM_ID") || bwc_die 70 "attach failed"
+BWC_HOLD=0; exec 9>&-
+aid=$(printf '%s' "$res" | FN=$(basename -- "$path") bwc_jq -r '[.attachments[]?|select(.fileName==$ENV.FN)|.id]|last // empty') || aid=''
+res=''
+[[ -n $aid ]] || bwc_die 70 "attach returned no attachment id"
+bwc_say "attached $aid to $BWC_ITEM_ID"

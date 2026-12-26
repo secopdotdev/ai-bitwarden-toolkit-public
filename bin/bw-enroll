@@ -1,0 +1,82 @@
+#!/usr/bin/env -S bash -p
+#: bw-enroll - OPERATOR ONLY, interactive terminal: store vault keys encrypted with Windows DPAPI.
+#: usage: bw-enroll [--replace master|clientid|clientsecret|bws [NAME...]]
+#: Asks only for keys that are missing (master password, API client id/secret, optional Secrets Manager token).
+#:   --replace  re-enter named keys that are already enrolled (needs a Yes click in a Windows dialog).
+#: Exit: 0 ok, 2 usage/no terminal/cancelled, 70 internal.
+set +x
+set -euo pipefail
+umask 077
+case ${1:-} in -h|--help) while IFS= read -r _l; do [[ $_l == "#: "* ]] && printf '%s\n' "${_l#"#: "}"; done <"$0"; exit 0 ;; esac      # docstring: the #: lines above
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/bw-common.sh"
+unset master cid csec bwst stage want reused names      # an ambient export of these names would reach every child's environment
+master='' cid='' csec='' bwst=''
+# Keys that are already enrolled are REUSED, never asked for again. Plain `bw-enroll` asks only for the required names that are
+# missing (master, clientid, clientsecret) and for the optional bws token when it is not enrolled yet. Replacing a key that is
+# enrolled needs the explicit form `bw-enroll --replace NAME [NAME...]` (and the Yes click). Ambient BW_* / BWS_* variables and
+# dotenv files are never read as values (bwc_init unsets and warns about the ambient ones).
+usage="bw-enroll [--replace master|clientid|clientsecret|bws [NAME...]]"
+all=(master clientid clientsecret bws)
+declare -A want=()
+replace=0 reused=()
+if (( $# )); then
+  [[ $1 == --replace && $# -ge 2 ]] || bwc_usage "$usage"
+  replace=1; shift
+  for n in "$@"; do
+    case $n in master|clientid|clientsecret|bws) ;; *) bwc_die 2 "unknown name '$n' (use master, clientid, clientsecret or bws); usage: $usage" ;; esac
+    [[ -z ${want[$n]:-} ]] || bwc_die 2 "duplicate name '$n'; usage: $usage"
+    want[$n]=1
+  done
+fi
+bwc_init
+bwc_need_tty
+enrolled() { [[ -s $DPAPI_DIR/$1.dpapi ]]; }
+if (( replace )); then
+  for n in "${all[@]}"; do
+    [[ -z ${want[$n]:-} ]] || enrolled "$n" || bwc_die 2 "$n is not enrolled, so there is nothing to replace (run bw-enroll without --replace to add it)"
+  done
+  # A terminal is necessary but not sufficient (an agent can allocate a pty): replacing keys that are already enrolled needs a
+  # Yes click in the Windows dialog, like bw-approve.
+  names=(); for n in "${all[@]}"; do [[ -z ${want[$n]:-} ]] || names+=("$n"); done
+  bwc_win_confirm "replace the enrolled vault key(s): ${names[*]} (bw-enroll --replace)?" || bwc_die 2 "cancelled (no Yes from the Windows confirmation dialog); the enrolled keys are unchanged"
+else
+  # test the required values before proceeding: whatever is already enrolled is used as it is
+  for n in "${all[@]}"; do if enrolled "$n"; then reused+=("$n"); else want[$n]=1; fi; done      # bws is optional: asked for, empty skips it
+  if (( ${#want[@]} == 0 )); then
+    bwc_say "already enrolled, nothing to do: ${reused[*]} (replace one with: bw-enroll --replace NAME)"
+    exit 0
+  fi
+  (( ${#reused[@]} == 0 )) || echo "Already enrolled, reused as they are: ${reused[*]}" >&2
+fi
+echo "Values are read from this terminal and stored with Windows DPAPI (this Windows login only)." >&2
+[[ -z ${want[master]:-} ]] || bwc_prompt master "Vault master password"
+[[ -z ${want[clientid]:-} ]] || bwc_prompt cid "API client_id" 0
+[[ -z ${want[clientsecret]:-} ]] || bwc_prompt csec "API client_secret"
+if [[ -n ${want[bws]:-} ]]; then
+  if (( replace )); then bwc_prompt bwst "Secrets Manager access token"
+  else bwc_prompt bwst "Secrets Manager access token (optional; empty to skip)"; fi
+fi
+[[ -z ${want[master]:-} || -n $master ]] || bwc_die 2 "master password and API key are required"
+[[ -z ${want[clientid]:-} || -n $cid ]] || bwc_die 2 "master password and API key are required"
+[[ -z ${want[clientsecret]:-} || -n $csec ]] || bwc_die 2 "master password and API key are required"
+[[ -z ${want[bws]:-} || -n $bwst || $replace == 0 ]] || bwc_die 2 "the Secrets Manager access token is empty; nothing was replaced"
+if [[ -z $master && -z $cid && -z $csec && -z $bwst ]]; then
+  bwc_say "nothing to store (Secrets Manager token skipped); enrolled keys unchanged: ${reused[*]}"
+  exit 0
+fi
+# Every value is encrypted into a private staging directory first; the live key files are only touched after all of them
+# succeeded, so a failure part-way never destroys or half-replaces the keys that were enrolled before.
+stage=$(mktemp -d "$BWC_CONF/.enroll.XXXXXX") || bwc_die 70 "cannot create a staging directory"
+trap 'c=$?; rm -rf -- "$stage" || true; bwc__exit "$c"' EXIT
+stored=()
+fail() { bwc_die 70 "DPAPI store failed for $1; the enrolled keys are unchanged"; }
+store() { printf '%s' "$2" | DPAPI_DIR=$stage dpapi_store "$1" || fail "$1"; stored+=("$1"); }
+if [[ -n $master ]]; then store master "$master"; fi
+if [[ -n $cid ]]; then store clientid "$cid"; fi
+if [[ -n $csec ]]; then store clientsecret "$csec"; fi
+if [[ -n $bwst ]]; then store bws "$bwst"; fi
+master='' cid='' csec='' bwst=''
+mkdir -p -- "$DPAPI_DIR"
+for n in "${stored[@]}"; do mv -f -- "$stage/$n.dpapi" "$DPAPI_DIR/$n.dpapi" || bwc_die 70 "could not move the new $n key into place"; done
+bwc_say "enrolled: ${stored[*]}"
+bwc_say "next: run bw-approve inside each repo the agent may use"

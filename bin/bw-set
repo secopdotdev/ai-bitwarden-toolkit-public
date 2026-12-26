@@ -1,0 +1,45 @@
+#!/usr/bin/env -S bash -p
+#: bw-set - set or rotate ONE field of an existing entry (a vault WRITE); the value is never printed.
+#: usage: bw-set ITEM FIELD (--generate[=LEN] | --stdin | --from-file PATH) [--keep-previous]
+#:   Exactly one input: --generate (random, 8..128), --stdin (one trailing newline dropped), --from-file.
+#:   --keep-previous  keep the old value in a hidden custom field named previous-FIELD. Cannot set uri or ssh-key.
+#: An archived entry is refused (5): unarchive it in the Bitwarden app first.
+#: Prints `updated ID field NAME`. Exit: 0 ok, 2 usage, 3 locked, 4 unauth, 5 refused, 6 not found/ambiguous, 70 internal.
+#: Example: cmd | jq -r .token | bw-set svc api-token --stdin
+set +x
+set -euo pipefail
+umask 077
+case ${1:-} in -h|--help) while IFS= read -r _l; do [[ $_l == "#: "* ]] && printf '%s\n' "${_l#"#: "}"; done <"$0"; exit 0 ;; esac      # docstring: the #: lines above
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/bw-common.sh"
+usage="bw-set ITEM FIELD (--generate[=LEN] | --stdin | --from-file PATH) [--keep-previous]"
+mode='' glen=32 keep=0 from='' pos=()
+setmode() { [[ -z $mode || $mode == "$1" ]] || bwc_usage "$usage"; mode=$1; }      # two different input modes are a usage error
+while (($#)); do
+  case $1 in
+    --generate) setmode gen; shift ;;
+    --generate=*) setmode gen; glen=${1#*=}; shift ;;
+    --stdin) setmode stdin; shift ;;
+    --from-file) [[ $# -ge 2 ]] || bwc_usage "$usage"; setmode file; from=$2; shift 2 ;;
+    --keep-previous) keep=1; shift ;;
+    -*) bwc_usage "$usage" ;;
+    *) pos+=("$1"); shift ;;
+  esac
+done
+(( ${#pos[@]} == 2 )) && [[ -n $mode ]] || bwc_usage "$usage"
+[[ ${pos[1]#field:} != "" ]] || bwc_usage "$usage"                                # empty field name
+[[ $glen =~ ^[0-9]{1,4}$ ]] || bwc_usage "$usage"
+glen=$((10#$glen))                                                                 # 08, 09 and 010 are decimal 8, 9 and 10, never octal
+(( glen >= 8 && glen <= 128 )) || bwc_usage "$usage"
+bwc_init
+case $mode in
+  stdin) [[ ! -t 0 ]] || bwc_usage "$usage"
+         BWC_NEW=$(cat; printf x); BWC_NEW=${BWC_NEW%x}; BWC_NEW=${BWC_NEW%$'\n'} ;;     # one trailing newline dropped
+  file)  [[ -f $from && ! -L $from && -r $from ]] || bwc_die 2 "bad --from-file"
+         BWC_NEW=$(cat -- "$from"; printf x); BWC_NEW=${BWC_NEW%x} ;;
+  gen)   bwc_need_bw; BWC_NEW=$(bwc_bw generate -ulns --length "$glen") || bwc_die 70 "generate failed" ;;
+esac
+[[ -n $BWC_NEW ]] || bwc_die 5 "refused by policy: empty input; nothing changed"
+bwc_get_item "${pos[0]}"
+bwc_item_set_field "${pos[1]}" "$keep" || bwc_die 70 "update failed"       # takes the vault lock and re-reads the item under it
+BWC_NEW=''
+bwc_say "updated $BWC_ITEM_ID field ${pos[1]#field:}"

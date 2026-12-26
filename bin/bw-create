@@ -1,0 +1,67 @@
+#!/usr/bin/env -S bash -p
+#: bw-create - create a vault entry in folder 'claude' (a vault WRITE; refuses a name that exists anywhere; archived entries are seen only with Premium).
+#: usage: bw-create NAME [--url U] [--username U] [--folder F] [--generate[=LEN]] [--password-stdin] [--note-stdin]
+#:   --url   must start with http(s)://.   --folder  'claude' or below.   --generate  random password, LEN 8..128 (default 32).
+#:   --password-stdin / --note-stdin  read that value from stdin. Never prints the password.
+#: NAME: `System kind | Scope | Role` - kind word first (OPNsense firewall, iDRAC bmc, Talos kubernetes), Scope a stable place or tenant (prod, home),
+#:   Role spelled out (read-only, operator, api-token, oauth-client, service-account NAME). No `/`, no leading/trailing space, no dates or v2.
+#:   Refused (2): `/`, leading/trailing space, non-printable-ASCII, over 120 characters, shaped like a UUID.
+#:   Hosts and IPs go in --url, not the name. A vendor portal display name is kept verbatim as the Scope unless it breaks a rule above. Search ignores notes: for a synonym add
+#:   a field: printf x | bw-set NAME field:aka-router --stdin. Full table: docs/USER-GUIDE.md, section Naming entries.
+#: Prints `created ID`. Exit: 0 ok, 2 usage, 3 locked, 4 unauth, 5 refused (name exists, empty secret), 70 internal.
+set +x
+set -euo pipefail
+umask 077
+case ${1:-} in -h|--help) while IFS= read -r _l; do [[ $_l == "#: "* ]] && printf '%s\n' "${_l#"#: "}"; done <"$0"; exit 0 ;; esac      # docstring: the #: lines above
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/bw-common.sh"
+unset pw note json res existing archived tmpl dups id                     # an ambient export of these names would reach every child's environment
+usage="bw-create NAME [--url U] [--username U] [--folder F] [--generate[=LEN]] [--password-stdin] [--note-stdin]"
+name='' url='' user='' folder='' gen=0 glen=32 pwin=0 notein=0
+while (($#)); do
+  case $1 in
+    --url) [[ $# -ge 2 ]] || bwc_usage "$usage"; url=$2; shift 2 ;;
+    --username) [[ $# -ge 2 ]] || bwc_usage "$usage"; user=$2; shift 2 ;;
+    --folder) [[ $# -ge 2 ]] || bwc_usage "$usage"; folder=$2; shift 2 ;;
+    --generate) gen=1; shift ;;
+    --generate=*) gen=1; glen=${1#*=}; shift ;;
+    --password-stdin) pwin=1; shift ;;
+    --note-stdin) notein=1; shift ;;
+    -*) bwc_usage "$usage" ;;
+    *) [[ -z $name ]] || bwc_usage "$usage"; name=$1; shift ;;
+  esac
+done
+[[ -n $name ]] || bwc_usage "$usage"
+bwc_name_ok "$name" || bwc_usage "$usage (NAME: 1..120 printable ASCII characters, no /, no leading or trailing space, not a UUID)"
+(( gen + pwin + notein >= 1 && pwin + notein <= 1 && gen + pwin <= 1 )) || bwc_usage "$usage"
+[[ $glen =~ ^[0-9]{1,4}$ ]] || bwc_usage "$usage"
+glen=$((10#$glen))                                           # 08, 09 and 010 are decimal 8, 9 and 10, never octal
+(( glen >= 8 && glen <= 128 )) || bwc_usage "$usage"
+[[ -z $url || $url =~ ^https?:// ]] || bwc_usage "$usage"
+(( ! (pwin + notein) )) || [[ ! -t 0 ]] || bwc_usage "$usage"
+bwc_init
+bwc_folder_id "${folder:-$BWC_FOLDER}"                     # policy check + unlock (takes the vault lock itself, so not held here)
+# inputs first: generated or stdin values are gathered before the vault lock is taken (no stdin read while holding it)
+pw='' note=''
+if (( gen )); then pw=$(bwc_bw generate -ulns --length "$glen") || bwc_die 70 "generate failed"; fi
+if (( pwin )); then pw=$(cat; printf x); pw=${pw%x}; pw=${pw%$'\n'}; fi
+if (( notein )); then note=$(cat; printf x); note=${note%x}; fi
+[[ -n $pw || -n $note ]] || bwc_die 5 "refused by policy: empty secret; nothing created"
+tmpl=$(bwc_bw get template item) || bwc_die 70 "bw get template failed"
+# duplicate check and create run under one vault lock, so two concurrent creates cannot both pass the check
+bwc_hold_vault
+existing=$(bwc_bw list items --search "$name") || bwc_die 70 "bw list items failed"
+archived=$(bwc_bw list items --search "$name" --archived) || bwc_die 70 "bw list items failed"      # the live list leaves archived entries out
+dups=$(printf '%s\n%s' "$existing" "$archived" | N=$name bwc_jq -s '[(if length==2 then . else error end)[][]|select(.name==$ENV.N)]|length') || bwc_die 70 "jq failed"
+[[ $dups =~ ^[0-9]+$ ]] || bwc_die 70 "jq failed"
+(( 10#$dups == 0 )) || bwc_die 5 "refused by policy: an entry with this name already exists"
+json=$(printf '%s' "$tmpl" | NM=$name UN=$user URL=$url FID=$BWC_FID PW=$pw NT=$note bwc_jq -c '
+  def nn($s): if $s == "" then null else $s end;
+  .type=1 | .name=$ENV.NM | .folderId=$ENV.FID | .notes=nn($ENV.NT)
+  | .login={username:nn($ENV.UN), password:nn($ENV.PW), totp:null,
+            uris:(if $ENV.URL=="" then [] else [{match:null,uri:$ENV.URL}] end)}') || bwc_die 70 "jq failed"
+res=$(printf '%s' "$json" | base64 -w0 | bwc_bw_in create item) || bwc_die 70 "create failed"
+BWC_HOLD=0; exec 9>&-
+id=$(printf '%s' "$res" | bwc_jq -r '.id // empty') || id=''
+pw='' note='' json='' res=''
+[[ -n $id ]] || bwc_die 70 "create returned no id"
+bwc_say "created $id"
